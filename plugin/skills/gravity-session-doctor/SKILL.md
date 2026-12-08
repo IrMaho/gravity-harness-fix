@@ -33,9 +33,16 @@ fallback to `~/.gemini/gravity-harness-logs/`).
    ```
 
    If `harness_config.json` sits in the plugin root (`../../..` relative to this
-   skill), `inspect_logs.py` resolves `logsDir` automatically.
+   skill), `inspect_logs.py` resolves `logsDir` automatically and ALSO checks
+   native Rust `antigravity-guard` hook schema validity (`PreInvocation` flat
+   array), live `guard_state_*.json` activity, and `guard_telemetry.jsonl`.
 
-2. **Run full transcript forensic audit** when checking historical conversations:
+2. **Verify cross-profile turbo & guard efficiency** via the paired `turbo-efficiency`
+   skill (`antigravity-diet-mode/skills/turbo-efficiency/scripts/check_efficiency.py --all-profiles --hours 24`)
+   to inspect cache hit %, `<=75K` context hygiene, `turbo` batching/AST/verify adoption,
+   and hook health across all isolated profiles (skipping `C:\Gravity-3`).
+
+3. **Run full transcript forensic audit** when checking historical conversations:
 
    Locate `sourceRepoDir` from `harness_config.json` and run:
 

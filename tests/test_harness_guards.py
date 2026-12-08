@@ -421,6 +421,255 @@ class InstallerAndAuditorTests(unittest.TestCase):
             self.assertIn("CRITICAL", html_content)
             self.assertIn("Task Context Isolation Matrix", html_content)
 
+    def test_context_cockpit_includes_cache_read_tokens_and_skips_null_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tf = Path(td) / "transcript.jsonl"
+            rows = [
+                {"step_index": 0, "type": "USER_INPUT", "content": "hi"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "input_tokens": 3000,
+                    "cache_read_tokens": 105000,
+                    "output_tokens": 1000,
+                },
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "input_tokens": None, "cache_read_tokens": None},
+            ]
+            tf.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+            rep = context_cockpit.analyze_conversation_context(
+                conv_id="conv-cache",
+                transcript_path=tf,
+                max_tokens=200000,
+            )
+            self.assertEqual(rep["current_tokens"], 109000)
+            self.assertEqual(rep["cache_read_tokens"], 105000)
+            self.assertEqual(rep["usage_pct"], 54.5)
+
+    def test_pre_invocation_live_95k_140k_alerts_and_compact_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            tf = Path(td) / "transcript.jsonl"
+
+            def _write_tokens(in_tok: int, cache_tok: int, out_tok: int) -> None:
+                tf.write_text(
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "input_tokens": in_tok,
+                        "cache_read_tokens": cache_tok,
+                        "output_tokens": out_tok,
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+
+            base = {
+                "conversationId": "conv-live-ctx",
+                "workspacePaths": [td],
+                "transcriptPath": str(tf),
+                "modelName": "test-model",
+            }
+
+            # 1) Cross 95K at step 16 (not divisible by 25!)
+            _write_tokens(3000, 94000, 500)
+            post_res = guard_and_log._handle_post_tool(
+                {**base, "stepIdx": 16, "toolCall": {"name": "read_file", "args": {"Path": "a.py", "StartLine": 1, "EndLine": 20}}},
+                logs_dir,
+            )
+            self.assertEqual(post_res, {})
+
+            pre1 = guard_and_log._handle_pre_invocation({**base, "initialNumSteps": 17}, logs_dir)
+            msg1 = pre1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Context Guard 95K", msg1)
+            self.assertIn("/compact", msg1)
+
+            # 2) Next turn immediately has zero duplicate spam
+            pre2 = guard_and_log._handle_pre_invocation({**base, "initialNumSteps": 18}, logs_dir)
+            self.assertEqual(pre2, {})
+
+            # 3) Cross 140K at step 31 (31 - 16 == 15 >= 15) -> RED ALERT
+            _write_tokens(3500, 142000, 1000)
+            pre3 = guard_and_log._handle_pre_invocation({**base, "initialNumSteps": 31}, logs_dir)
+            msg3 = pre3["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("RED ALERT", msg3)
+            self.assertIn("146,500", msg3)
+
+            # 4) After /compact drops context < 75K, tier resets cleanly
+            _write_tokens(2000, 30000, 500)
+            pre4 = guard_and_log._handle_pre_invocation({**base, "initialNumSteps": 46}, logs_dir)
+            self.assertEqual(pre4, {})
+
+            # 5) Growing back above 95K triggers 95K alert again cleanly
+            _write_tokens(3000, 95000, 500)
+            pre5 = guard_and_log._handle_pre_invocation({**base, "initialNumSteps": 61}, logs_dir)
+            msg5 = pre5["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Context Guard 95K", msg5)
+
+    def test_read_thrash_turbo_redirect_and_large_edit_target_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            base = {"conversationId": "conv-turbo", "workspacePaths": [td], "stepIdx": 5, "modelName": "test"}
+            old_env = os.environ.get("GRAVITY_ASSUME_TURBO")
+            os.environ["GRAVITY_ASSUME_TURBO"] = "1"
+            try:
+                for i, (s, e) in enumerate([(1, 40), (41, 80), (81, 120)], start=1):
+                    p = {**base, "stepIdx": i, "toolCall": {"name": "read_file", "args": {"Path": "src/app.py", "StartLine": s, "EndLine": e}}}
+                    self.assertEqual(guard_and_log._handle_pre_tool(p, logs_dir)["decision"], "allow")
+                    guard_and_log._handle_post_tool(p, logs_dir)
+
+                # 4th read_file on same file redirects deterministically to turbo MCP
+                p4 = {**base, "stepIdx": 4, "toolCall": {"name": "read_file", "args": {"Path": "src/app.py", "StartLine": 121, "EndLine": 160}}}
+                r4 = guard_and_log._handle_pre_tool(p4, logs_dir)
+                self.assertEqual(r4["decision"], "deny")
+                self.assertIn("turbo", r4["reason"].lower())
+
+                # Oversized edit_file Target (>60 lines) is denied
+                big_target = "\n".join(f"line_{idx} = {idx}" for idx in range(65))
+                edit_big = {**base, "toolCall": {"name": "edit_file", "args": {"Path": "src/app.py", "Target": big_target, "Replacement": "x = 1"}}}
+                r_big = guard_and_log._handle_pre_tool(edit_big, logs_dir)
+                self.assertEqual(r_big["decision"], "deny")
+                self.assertIn("l:hh", r_big["reason"].lower())
+
+                # Normal <=60 line edit Target is allowed
+                small_target = "\n".join(f"line_{idx} = {idx}" for idx in range(25))
+                edit_ok = {**base, "toolCall": {"name": "edit_file", "args": {"Path": "src/app.py", "Target": small_target, "Replacement": "x = 1"}}}
+                self.assertEqual(guard_and_log._handle_pre_tool(edit_ok, logs_dir)["decision"], "allow")
+
+                # When turbo is unavailable, 4th read is NOT deadlocked
+                os.environ["GRAVITY_ASSUME_TURBO"] = "0"
+                self.assertEqual(guard_and_log._handle_pre_tool(p4, logs_dir)["decision"], "allow")
+            finally:
+                if old_env is None:
+                    os.environ.pop("GRAVITY_ASSUME_TURBO", None)
+                else:
+                    os.environ["GRAVITY_ASSUME_TURBO"] = old_env
+
+    def test_large_cmd_output_and_agents_md_cache_bust_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            brain_root = Path(td) / "brain" / "conv-cmd" / ".system_generated"
+            (brain_root / "logs").mkdir(parents=True, exist_ok=True)
+            (brain_root / "steps" / "22").mkdir(parents=True, exist_ok=True)
+            tf = brain_root / "logs" / "transcript.jsonl"
+            (brain_root / "steps" / "22" / "output.txt").write_text("X" * 12000, encoding="utf-8")
+
+            # Transcript at 110K live tokens
+            tf.write_text(
+                json.dumps({"step_index": 20, "type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 105000, "output_tokens": 500}) + "\n",
+                encoding="utf-8",
+            )
+            base = {"conversationId": "conv-cmd", "workspacePaths": [td], "transcriptPath": str(tf), "modelName": "test"}
+
+            # 1) Large run_command (>8KB spillover file) queues live alert for PreInvocation
+            guard_and_log._handle_post_tool(
+                {**base, "stepIdx": 22, "toolCall": {"name": "run_command", "args": {"CommandLine": "git log -p"}}},
+                logs_dir,
+            )
+            pre = guard_and_log._handle_pre_invocation({**base, "initialNumSteps": 23}, logs_dir)
+            msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Large Command Output", msg)
+            self.assertIn("turbo", msg.lower())
+
+            # 2) Editing AGENTS.md above 80K triggers Prompt-Cache-Bust ask
+            edit_agents = {**base, "stepIdx": 24, "toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / "AGENTS.md"), "Target": "a", "Replacement": "b"}}}
+            r_ask = guard_and_log._handle_pre_tool(edit_agents, logs_dir)
+            self.assertEqual(r_ask["decision"], "ask")
+            self.assertIn("cache", r_ask["reason"].lower())
+
+            # 3) Editing AGENTS.md below 80K is allowed directly
+            tf.write_text(
+                json.dumps({"step_index": 25, "type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 40000, "output_tokens": 500}) + "\n",
+                encoding="utf-8",
+            )
+            base_low = {**base, "conversationId": "conv-low"}
+            r_ok = guard_and_log._handle_pre_tool(
+                {**base_low, "stepIdx": 5, "toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / "AGENTS.md"), "Target": "a", "Replacement": "b"}}},
+                logs_dir,
+            )
+            self.assertEqual(r_ok["decision"], "allow")
+
+    def test_discover_gemini_roots_protects_gravity_3(self) -> None:
+        roots = install_harness.discover_gemini_roots()
+        for r in roots:
+            self.assertNotIn("gravity-3", str(r).lower())
+
+    def test_floor_aware_context_guard_no_nagging_after_compact_and_sticky_floor_alternatives(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            tf = Path(td) / "transcript.jsonl"
+
+            # Simulate /compact (CHECKPOINT) leaving a sticky 120K baseline + only 10 steps since compact
+            rows = [
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 200000, "cache_read_tokens": 0, "output_tokens": 500},
+                {"step_index": 2, "type": "CHECKPOINT"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 115000, "output_tokens": 500},
+                *[{"step_index": 4 + i, "type": "USER_INPUT", "content": "ok"} for i in range(8)],
+                {"step_index": 12, "type": "PLANNER_RESPONSE", "input_tokens": 4000, "cache_read_tokens": 135000, "output_tokens": 500},
+            ]
+            tf.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            base = {"conversationId": "conv-sticky", "workspacePaths": [td], "transcriptPath": str(tf), "modelName": "test"}
+
+            # 1) Just compacted (<25 steps & <45K growth): MUST emit ZERO alerts even though total is 139.5K!
+            pre_quiet = guard_and_log._handle_pre_invocation({**base, "initialNumSteps": 20}, logs_dir)
+            self.assertEqual(pre_quiet, {})
+
+            # 2) Grow +65K above 120.5K sticky floor (>=25 steps since compact) -> suggests alternatives, NOT /compact spam
+            rows.extend([{"step_index": 13 + i, "type": "USER_INPUT", "content": "work"} for i in range(20)])
+            rows.append({"step_index": 34, "type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 180000, "output_tokens": 500})
+            tf.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            pre_alt = guard_and_log._handle_pre_invocation({**base, "initialNumSteps": 40}, logs_dir)
+            msg = pre_alt["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("High Baseline", msg)
+            self.assertIn("Do NOT ask the user to run /compact", msg)
+            self.assertIn("fresh chat", msg.lower())
+
+            # 3) Small extra growth (+10K) after alerting -> stays silent (needs +60K growth)
+            rows.append({"step_index": 35, "type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 190000, "output_tokens": 500})
+            tf.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            pre_silent = guard_and_log._handle_pre_invocation({**base, "initialNumSteps": 60}, logs_dir)
+            self.assertEqual(pre_silent, {})
+
+    def test_turbo_v2_shell_cat_block_and_sequential_read_nudge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            base = {"conversationId": "conv-tv2", "workspacePaths": [td], "stepIdx": 5, "modelName": "test"}
+            old_env = os.environ.get("GRAVITY_ASSUME_TURBO")
+            os.environ["GRAVITY_ASSUME_TURBO"] = "1"
+            try:
+                # Bare Get-Content / cat blocked -> turbo read
+                r_cat = guard_and_log._handle_pre_tool(
+                    {**base, "toolCall": {"name": "run_command", "args": {"CommandLine": "Get-Content src/app.py"}}},
+                    logs_dir,
+                )
+                self.assertEqual(r_cat["decision"], "deny")
+                self.assertIn("turbo", r_cat["reason"].lower())
+
+                # Piped command stays allowed
+                r_pipe = guard_and_log._handle_pre_tool(
+                    {**base, "toolCall": {"name": "run_command", "args": {"CommandLine": "cat src/app.py | head -n 5"}}},
+                    logs_dir,
+                )
+                self.assertEqual(r_pipe["decision"], "allow")
+
+                # 4 sequential read_file calls across different files -> queues [Turbo v2 Tip]
+                for i in range(1, 5):
+                    guard_and_log._handle_post_tool(
+                        {**base, "stepIdx": i, "toolCall": {"name": "read_file", "args": {"Path": f"f{i}.py", "StartLine": 1, "EndLine": 30}}},
+                        logs_dir,
+                    )
+                pre = guard_and_log._handle_pre_invocation({**base, "initialNumSteps": 6}, logs_dir)
+                msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("Turbo v2 Tip", msg)
+            finally:
+                if old_env is None:
+                    os.environ.pop("GRAVITY_ASSUME_TURBO", None)
+                else:
+                    os.environ["GRAVITY_ASSUME_TURBO"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main()

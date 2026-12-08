@@ -44,6 +44,9 @@ def discover_gemini_roots(extra_roots: list[str] | None = None) -> list[Path]:
 
     if os.name == "nt":
         for p in Path("C:/").glob("Gravity-*/home/.gemini"):
+            # Strictly protect C:\Gravity-3 host profile
+            if p.parent.parent.name.lower() == "gravity-3":
+                continue
             candidates.append(p)
 
     for raw in extra_roots or []:

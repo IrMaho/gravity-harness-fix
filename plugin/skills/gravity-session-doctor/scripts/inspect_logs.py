@@ -41,15 +41,76 @@ def resolve_logs_dir(explicit: str = "") -> Path:
     return PLUGIN_ROOT / "logs"
 
 
+def inspect_native_guard_health() -> None:
+    """Report native Rust antigravity-guard hook schema & telemetry status for this profile."""
+    gemini_dir = None
+    for anc in Path(__file__).resolve().parents:
+        if anc.name.lower() == ".gemini":
+            gemini_dir = anc
+            break
+    if gemini_dir is None:
+        gemini_dir = Path.home() / ".gemini"
+
+    diet_dir = gemini_dir / "config" / "plugins" / "antigravity-diet-mode"
+    hooks_p = diet_dir / "hooks.json"
+    schema_issues: list[str] = []
+    if hooks_p.is_file():
+        try:
+            hj = json.loads(hooks_p.read_text(encoding="utf-8", errors="replace"))
+            for hk, spec in hj.items():
+                if not isinstance(spec, dict):
+                    continue
+                for flat_ev in ("SessionStart", "PreInvocation", "PostInvocation", "Stop"):
+                    for idx, item in enumerate(spec.get(flat_ev) or []):
+                        if not isinstance(item, dict) or "hooks" in item or "command" not in item:
+                            schema_issues.append(f"{hk}.{flat_ev}[{idx}] invalid flat handler")
+        except Exception as exc:
+            schema_issues.append(f"JSON parse error: {exc}")
+    else:
+        schema_issues.append("antigravity-diet-mode/hooks.json missing")
+
+    cache_dir = gemini_dir / "antigravity" / "cache"
+    real_states = 0
+    telem_total = 0
+    telem_cats: Counter[str] = Counter()
+    if cache_dir.is_dir():
+        real_states = sum(
+            1
+            for f in cache_dir.glob("guard_state_*.json")
+            if f.name not in ("guard_state_default.json", "guard_state_bench_conv.json")
+        )
+        gt = cache_dir / "guard_telemetry.jsonl"
+        if gt.is_file():
+            for ln in gt.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                    telem_total += 1
+                    telem_cats[str(rec.get("category") or rec.get("kind") or "unknown")] += 1
+                except Exception:
+                    continue
+
+    print("\n=== Native Rust antigravity-guard Health ===")
+    print(f"  Profile .gemini  : {gemini_dir}")
+    print(f"  hooks.json schema: {'OK' if not schema_issues else 'BROKEN -> ' + '; '.join(schema_issues)}")
+    print(f"  Active conv states: {real_states} | guard_telemetry events: {telem_total}")
+    if telem_cats:
+        print(f"  Guard categories : {dict(telem_cats.most_common(10))}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Inspect gravity-harness-fix telemetry logs.")
     parser.add_argument("--logs-dir", default="", help="Override telemetry logs directory")
     parser.add_argument("--tail", type=int, default=25, help="Number of latest events to show")
     args = parser.parse_args()
 
+    inspect_native_guard_health()
+
     logs_dir = resolve_logs_dir(args.logs_dir)
     log_file = logs_dir / "session-issues.jsonl"
-    print(f"Telemetry directory: {logs_dir}")
+    print(f"\nTelemetry directory: {logs_dir}")
 
     if not log_file.exists():
         print("No session-issues.jsonl recorded yet (no anomalies detected or plugin not yet triggered).")

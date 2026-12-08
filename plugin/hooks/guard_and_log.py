@@ -31,6 +31,270 @@ _BIG_READ_SOURCE_SUFFIXES = frozenset({
     ".go", ".rs", ".java", ".kt", ".cpp", ".c", ".h",
 })
 
+_SKIP_TURBO_READ_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico",
+    ".pdf", ".mp3", ".wav", ".ogg", ".mp4", ".webm", ".mov", ".avi",
+})
+
+_MAX_READ_FILE_COUNT = 3
+_MAX_EDIT_TARGET_LINES = 60
+_LARGE_CMD_OUTPUT_BYTES = 8192
+_CONTEXT_CHECK_INTERVAL_STEPS = 15
+_CONTEXT_WARN_95K = 95_000
+_CONTEXT_RED_140K = 140_000
+_CONTEXT_RESET_BELOW = 75_000
+_AGENTS_CACHE_BUST_TOKENS = 80_000
+
+
+def _queue_alert(state: dict[str, Any], message: str) -> None:
+    """Queue a concise live alert for delivery on the next PreInvocation turn."""
+    msg = message.strip()
+    if not msg:
+        return
+    pending: list[str] = list(state.get("pending_alerts") or [])
+    if msg not in pending:
+        pending.append(msg)
+    state["pending_alerts"] = pending[-4:]
+
+
+def _is_turbo_available(payload: dict[str, Any]) -> bool:
+    """Return True if turbo-kernel MCP is configured in the active Antigravity profile."""
+    override = os.environ.get("GRAVITY_ASSUME_TURBO", "").strip().lower()
+    if override in ("1", "true", "yes"):
+        return True
+    if override in ("0", "false", "no"):
+        return False
+
+    candidates: list[Path] = []
+    tp_raw = str(payload.get("transcriptPath") or "").strip()
+    if tp_raw:
+        try:
+            for parent in Path(tp_raw).resolve().parents:
+                if parent.name.lower() == "antigravity":
+                    candidates.append(parent / "mcp_config.json")
+                    break
+        except OSError:
+            pass
+    plugin_gemini_dir = PLUGIN_ROOT.parent.parent.parent
+    if plugin_gemini_dir.name.lower() == ".gemini":
+        candidates.append(plugin_gemini_dir / "antigravity" / "mcp_config.json")
+    candidates.append(Path.home() / ".gemini" / "antigravity" / "mcp_config.json")
+
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                servers = data.get("mcpServers") or {}
+                if isinstance(servers, dict) and any("turbo" in k.lower() for k in servers):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _is_cache_sensitive_rule_file(fpath: str) -> bool:
+    """Return True for AGENTS.md or plugin/workspace rules/*.md that sit at byte 0 of system prompt."""
+    if not fpath:
+        return False
+    norm = fpath.replace("\\", "/").lower()
+    name = Path(norm).name
+    if name == "agents.md":
+        return True
+    if name.endswith(".md") and "/rules/" in norm:
+        return True
+    return False
+
+
+def _get_live_context_report(payload: dict[str, Any], conv_id: str) -> dict[str, Any]:
+    """Read live context utilization (input + cache_read + output) via context_cockpit."""
+    cockpit_dir = PLUGIN_ROOT / "skills" / "context-guard" / "scripts"
+    if str(cockpit_dir) not in sys.path:
+        sys.path.insert(0, str(cockpit_dir))
+    try:
+        import context_cockpit
+        tp = str(payload.get("transcriptPath") or "").strip() or None
+        return context_cockpit.analyze_conversation_context(
+            conv_id=conv_id,
+            max_tokens=200000,
+            transcript_path=tp,
+        )
+    except Exception:
+        return {}
+
+
+def _check_context_budget(
+    payload: dict[str, Any],
+    logs_dir: Path,
+    state: dict[str, Any],
+    step_idx: int,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Floor-aware context monitor: zero post-/compact nagging, real alternatives on sticky floors."""
+    last_check = int(state.get("last_context_check_step") or 0)
+    if not force:
+        if step_idx < _CONTEXT_CHECK_INTERVAL_STEPS:
+            return {}
+        if (step_idx - last_check) < _CONTEXT_CHECK_INTERVAL_STEPS:
+            return {}
+
+    conv_id = str(payload.get("conversationId") or "unknown")
+    state["last_context_check_step"] = max(step_idx, last_check)
+    rep = _get_live_context_report(payload, conv_id)
+    current_tokens = int(rep.get("current_tokens") or 0)
+    if current_tokens <= 0:
+        return rep
+
+    state["last_context_tokens"] = current_tokens
+    if current_tokens < _CONTEXT_RESET_BELOW:
+        state["last_context_warn_tier"] = 0
+        state["last_alerted_tokens"] = 0
+        return rep
+
+    compacts = int(rep.get("checkpoint_compactions") or 0)
+    baseline = int(rep.get("baseline_after_compact") or 0)
+    growth = int(rep.get("growth_since_compact") or 0)
+    steps_since = int(rep.get("steps_since_compact") or 0)
+    compact_effective = bool(rep.get("compact_effective", True))
+
+    # Post-/compact cooldown: never nag when user just compacted or chat barely grew since compact
+    if compacts > 0 and (steps_since < 25 or growth < 45_000):
+        return rep
+
+    warn_tier = int(state.get("last_context_warn_tier") or 0)
+    last_alerted = int(state.get("last_alerted_tokens") or 0)
+
+    # Sticky high floor after /compact (baseline >= 90K): /compact won't shrink it further -> suggest real alternatives
+    if compacts > 0 and not compact_effective:
+        next_trigger = max(baseline + 60_000, last_alerted + 60_000)
+        if current_tokens >= next_trigger:
+            _append_issue(
+                logs_dir,
+                payload,
+                severity="warning",
+                category="context_sticky_floor_growth",
+                signature=f"tokens_{current_tokens}",
+                detail=f"Context grew +{growth:,} above sticky post-compact floor {baseline:,} (now {current_tokens:,}).",
+                hint="Do not spam /compact; use turbo v2 DSL, Flash subagents, or memory_checkpoint + fresh chat.",
+                state=state,
+            )
+            _queue_alert(
+                state,
+                f"[Context Guard — High Baseline {current_tokens:,} tok (post-compact floor {baseline:,})] "
+                "Do NOT ask the user to run /compact again (floor is sticky). Alternatives: "
+                "(1) stay lean via turbo v2 `q` DSL (`locate`/`pack`/`read`) & Flash subagents, or "
+                "(2) save L2 state with `memory_checkpoint` and switch to a fresh chat (resets floor to ~30K).",
+            )
+            state["last_alerted_tokens"] = current_tokens
+            state["last_context_warn_tier"] = 2
+        return rep
+
+    # Standard floor: alert once at 95K and once at 140K, then stay silent unless +60K further growth
+    if current_tokens >= _CONTEXT_RED_140K:
+        if warn_tier < 2 or (last_alerted > 0 and current_tokens >= last_alerted + 60_000):
+            _append_issue(
+                logs_dir,
+                payload,
+                severity="warning",
+                category="context_limit_red_140k",
+                signature=f"tokens_{current_tokens}",
+                detail=f"Live context reached {current_tokens:,} tokens ({rep.get('usage_pct', 0)}%). High risk of 5-min cache-TTL miss.",
+                hint="Recommend /compact once (or fresh chat + memory_checkpoint if floor is sticky) and use turbo v2.",
+                state=state,
+            )
+            if float(rep.get("usage_pct") or 0) >= 80.0:
+                _append_issue(
+                    logs_dir,
+                    payload,
+                    severity="warning",
+                    category="context_limit_80_percent",
+                    signature=f"tokens_{current_tokens}",
+                    detail=f"Context utilization reached {rep.get('usage_pct', 0)}% ({current_tokens:,} tokens).",
+                    hint="Snapshot to L2 with memory_checkpoint and run /compact or fresh chat.",
+                    state=state,
+                )
+            _queue_alert(
+                state,
+                f"[Context Guard RED ALERT] Live context is ~{current_tokens:,} tokens (>=140K). "
+                "Keep turns minimal via turbo v2 (`q` DSL) & Flash subagents; suggest `/compact` once "
+                "(or `memory_checkpoint` + fresh chat if already compacted).",
+            )
+            state["last_context_warn_tier"] = 2
+            state["last_alerted_tokens"] = current_tokens
+            state["last_red_alert_step"] = step_idx
+    elif current_tokens >= _CONTEXT_WARN_95K:
+        if warn_tier < 1:
+            _append_issue(
+                logs_dir,
+                payload,
+                severity="warning",
+                category="context_limit_95k",
+                signature=f"tokens_{current_tokens}",
+                detail=f"Live context crossed cache-aware 95K threshold ({current_tokens:,} tokens).",
+                hint="Use batched turbo v2 DSL / Flash subagents and consider /compact before 140K.",
+                state=state,
+            )
+            _queue_alert(
+                state,
+                f"[Context Guard 95K] Live context reached ~{current_tokens:,} tokens. "
+                "Use batched turbo v2 (`q` DSL: locate/pack/read) & Flash subagents; suggest `/compact` if not recently compacted.",
+            )
+            state["last_context_warn_tier"] = 1
+            state["last_alerted_tokens"] = current_tokens
+
+    return rep
+
+
+def _measure_cmd_output_bytes(payload: dict[str, Any], step_idx: int) -> int:
+    """Measure run_command output size from payload, step spillover file, or transcript tail."""
+    for key in ("output", "result", "toolOutput"):
+        val = payload.get(key)
+        if isinstance(val, str) and val:
+            return len(val.encode("utf-8", errors="replace"))
+        if isinstance(val, dict) and val:
+            return len(json.dumps(val, ensure_ascii=False).encode("utf-8", errors="replace"))
+
+    tp_raw = str(payload.get("transcriptPath") or "").strip()
+    if not tp_raw:
+        return 0
+    tp = Path(tp_raw)
+
+    if step_idx > 0:
+        for cand_idx in (step_idx, step_idx + 1):
+            spill = tp.parent.parent / "steps" / str(cand_idx) / "output.txt"
+            try:
+                if spill.is_file():
+                    return spill.stat().st_size
+            except OSError:
+                pass
+
+    for log_cand in (tp.parent / "transcript_full.jsonl", tp):
+        if not log_cand.is_file():
+            continue
+        try:
+            size = log_cand.stat().st_size
+            with log_cand.open("rb") as f:
+                if size > 65536:
+                    f.seek(size - 65536)
+                    f.readline()  # discard partial first line
+                tail = f.read().decode("utf-8", errors="replace").splitlines()
+            for raw_line in reversed(tail[-20:]):
+                if not raw_line.strip():
+                    continue
+                try:
+                    row = json.loads(raw_line)
+                except Exception:
+                    continue
+                if row.get("type") != "GENERIC":
+                    continue
+                r_step = int(row.get("step_index") or 0)
+                if step_idx <= 0 or r_step in (step_idx, step_idx + 1):
+                    content = str(row.get("content") or "")
+                    return len(content.encode("utf-8", errors="replace"))
+        except OSError:
+            continue
+    return 0
+
 
 def _load_memory_engine():
     """Fail-open lazy import of memory_engine from skills/memory-sync/scripts."""
@@ -124,6 +388,12 @@ def _load_state(logs_dir: Path, conv_id: str) -> dict[str, Any]:
         "last_pytest_failed": False,
         "gate_running_ts": 0.0,
         "last_bloat_step_logged": 0,
+        "last_context_check_step": 0,
+        "last_context_tokens": 0,
+        "last_context_warn_tier": 0,
+        "last_red_alert_step": 0,
+        "pending_alerts": [],
+        "agents_md_warned": {},
         "issue_counts": {},
     }
 
@@ -378,28 +648,106 @@ def _handle_pre_tool(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]:
                 return {"decision": "ask", "reason": reason}
             state["gate_running_ts"] = now
             _save_state(logs_dir, conv_id, state)
+        if _is_turbo_available(payload) and not any(ch in cmd for ch in ("|", ">", "<", "&&", ";", "\n")):
+            m_cat = re.match(r"^\s*(?:cat|type|get-content|gc)\s+['\"]?([^\s'\";|><&]+)['\"]?\s*$", cmd.strip(), re.I)
+            if m_cat:
+                target_arg = m_cat.group(1)
+                reason = (
+                    f"Blocked raw shell file dump (`{cmd.strip()[:60]}`). "
+                    f"Use `turbo` MCP v2 (`q: \"read {target_arg} 1-120\"`) for L:HH anchors and disk epistemic deltas."
+                )
+                _append_issue(
+                    logs_dir,
+                    payload,
+                    severity="prevented",
+                    category="raw_shell_cat_blocked",
+                    signature=Path(target_arg).name,
+                    detail=reason,
+                    hint="Use turbo MCP q='read <file> 1-120' instead of raw cat/Get-Content.",
+                    state=state,
+                )
+                _save_state(logs_dir, conv_id, state)
+                return {"decision": "deny", "reason": reason}
 
         return {"decision": "allow"}
 
-    if tool_name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
-        fpath = _normalize_path(args.get("Path") or args.get("TargetFile"))
-        if fpath and state.get("edit_error_files", {}).get(fpath):
-            reason = (
-                f"Blocked blind edit retry on {Path(fpath).name}: previous edit failed on target match. "
-                "Inspect the exact lines with read_file/view_file first."
-            )
-            _append_issue(
-                logs_dir,
-                payload,
-                severity="prevented",
-                category="blind_edit_retry_blocked",
-                signature=Path(fpath).name,
-                detail=reason,
-                hint="Read the exact target range before retrying failed edit_file.",
-                state=state,
-            )
-            _save_state(logs_dir, conv_id, state)
-            return {"decision": "deny", "reason": reason}
+    if tool_name in ("edit_file", "replace_file_content", "multi_replace_file_content", "write_file", "write_to_file"):
+        fpath = _normalize_path(args.get("Path") or args.get("TargetFile") or args.get("path"))
+        if tool_name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+            if fpath and state.get("edit_error_files", {}).get(fpath):
+                reason = (
+                    f"Blocked blind edit retry on {Path(fpath).name}: previous edit failed on target match. "
+                    "Use `turbo` MCP `read` + `patch` (2-byte L:HH anchors) or inspect exact lines with read_file first."
+                )
+                _append_issue(
+                    logs_dir,
+                    payload,
+                    severity="prevented",
+                    category="blind_edit_retry_blocked",
+                    signature=Path(fpath).name,
+                    detail=reason,
+                    hint="Use turbo read + patch (L:HH) or inspect the exact target range before retrying.",
+                    state=state,
+                )
+                _save_state(logs_dir, conv_id, state)
+                return {"decision": "deny", "reason": reason}
+
+            target_text = str(args.get("Target") or args.get("TargetContent") or "")
+            if target_text:
+                target_lines = target_text.count("\n") + 1
+                if target_lines > _MAX_EDIT_TARGET_LINES:
+                    fname = Path(fpath).name if fpath else "file"
+                    reason = (
+                        f"Blocked {tool_name} on {fname} with oversized Target ({target_lines} lines > {_MAX_EDIT_TARGET_LINES}). "
+                        "Use 1 batched `turbo` MCP `patch` with 2-byte `L:HH` line anchors (or split into smaller <=60-line edits) "
+                        "to eliminate edit_mismatch and token waste."
+                    )
+                    _append_issue(
+                        logs_dir,
+                        payload,
+                        severity="prevented",
+                        category="large_edit_target_blocked",
+                        signature=fname,
+                        detail=reason,
+                        hint="Use turbo MCP patch with L:HH anchors instead of large edit_file Target blocks.",
+                        state=state,
+                    )
+                    _save_state(logs_dir, conv_id, state)
+                    return {"decision": "deny", "reason": reason}
+
+        if fpath and _is_cache_sensitive_rule_file(fpath):
+            live_tokens = int(state.get("last_context_tokens") or 0)
+            if payload.get("transcriptPath"):
+                rep = _get_live_context_report(payload, conv_id)
+                rep_tok = int(rep.get("current_tokens") or 0)
+                if rep_tok > 0:
+                    live_tokens = rep_tok
+                    state["last_context_tokens"] = live_tokens
+            if live_tokens >= _AGENTS_CACHE_BUST_TOKENS:
+                warned_map = state.setdefault("agents_md_warned", {})
+                last_warned = float(warned_map.get(fpath, 0.0))
+                if (now - last_warned) >= 120.0:
+                    warned_map[fpath] = now
+                    fname = Path(fpath).name
+                    reason = (
+                        f"Prompt-Cache-Bust Warning: Editing {fname} while live context is ~{live_tokens:,} tokens "
+                        f"(>={_AGENTS_CACHE_BUST_TOKENS:,}) invalidates Google's system-prompt prefix cache at byte 0 "
+                        f"and will burn ~{live_tokens:,} uncached tokens on the next turn. "
+                        "Batch all AGENTS.md changes into 1 final edit at the end of the session (or run /compact first), "
+                        "or confirm to proceed now."
+                    )
+                    _append_issue(
+                        logs_dir,
+                        payload,
+                        severity="prevented",
+                        category="agents_md_cache_bust_prompt",
+                        signature=fname,
+                        detail=reason,
+                        hint="Avoid mid-session AGENTS.md edits in >80K chats; batch into 1 end-of-session edit.",
+                        state=state,
+                    )
+                    _save_state(logs_dir, conv_id, state)
+                    return {"decision": "ask", "reason": reason}
         return {"decision": "allow"}
 
     if tool_name in ("read_file", "view_file"):
@@ -421,11 +769,33 @@ def _handle_pre_tool(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]:
                 category="duplicate_read_blocked",
                 signature=Path(fpath).name,
                 detail=reason,
-                hint="Reuse prior read output or locate exact block with rg -n.",
+                hint="Reuse prior read output or use turbo MCP epistemic deltas.",
                 state=state,
             )
             _save_state(logs_dir, conv_id, state)
             return {"decision": "deny", "reason": reason}
+
+        if fpath and Path(fpath).suffix.lower() not in _SKIP_TURBO_READ_EXTS:
+            prior_reads = int(state.get("read_counts", {}).get(fpath, 0))
+            if prior_reads >= _MAX_READ_FILE_COUNT and _is_turbo_available(payload):
+                fname = Path(fpath).name
+                reason = (
+                    f"Blocked {prior_reads + 1}th read_file on {fname} (anti-read_thrash, >{_MAX_READ_FILE_COUNT} reads). "
+                    "Switch to 1 batched `turbo` MCP call (`map` + targeted `read` / `patch` with 2-byte L:HH anchors) "
+                    "so unchanged ranges return 1-line epistemic deltas."
+                )
+                _append_issue(
+                    logs_dir,
+                    payload,
+                    severity="prevented",
+                    category="read_thrash_turbo_redirect",
+                    signature=fname,
+                    detail=reason,
+                    hint="Use turbo MCP map/read/patch instead of repeated read_file calls on the same file.",
+                    state=state,
+                )
+                _save_state(logs_dir, conv_id, state)
+                return {"decision": "deny", "reason": reason}
 
         if not start and not end and raw_path:
             target = Path(raw_path)
@@ -443,8 +813,8 @@ def _handle_pre_tool(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]:
                         if line_count > 260:
                             reason = (
                                 f"Blocked un-ranged full-file read of {target.name} ({line_count} lines). "
-                                "Use MCP `symbol_lookup` / `memory_search` (or `rg -n`) first, "
-                                "then call `read_file` with explicit `StartLine` and `EndLine` (<= 200 lines)."
+                                "Use `turbo` MCP `map`/`search` (or `symbol_lookup`) first, "
+                                "then read exact <= 120-line ranges with StartLine and EndLine."
                             )
                             _append_issue(
                                 logs_dir,
@@ -453,7 +823,7 @@ def _handle_pre_tool(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]:
                                 category="big_unranged_read_blocked",
                                 signature=target.name,
                                 detail=reason,
-                                hint="Use symbol_lookup / memory_search (or rg -n) first, then read <= 200 lines with StartLine and EndLine.",
+                                hint="Use turbo map/search or symbol_lookup first, then read <= 120 lines.",
                                 state=state,
                             )
                             _save_state(logs_dir, conv_id, state)
@@ -552,7 +922,7 @@ def _handle_post_tool(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]
             rc = state.setdefault("read_counts", {})
             cnt = int(rc.get(fpath, 0)) + 1
             rc[fpath] = cnt
-            if cnt in (8, 16, 25):
+            if cnt in (4, 8, 16, 25):
                 _append_issue(
                     logs_dir,
                     payload,
@@ -560,9 +930,26 @@ def _handle_post_tool(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]
                     category="read_thrash",
                     signature=Path(fpath).name,
                     detail=f"File {Path(fpath).name} has been read {cnt} times in this session.",
-                    hint="Use rg -n for symbol lookup and keep edits scoped to avoid re-reads.",
+                    hint="Use batched turbo v2 (q='locate/map/read') or rg -n to eliminate repeated reads.",
                     state=state,
                 )
+                _queue_alert(
+                    state,
+                    f"[Read Thrash] {Path(fpath).name} read {cnt}x. Switch to `turbo` v2 (`q: \"locate ... / read ...\"` + `patch` L:HH).",
+                )
+            seq_reads = int(state.get("consecutive_read_files") or 0) + 1
+            if seq_reads >= 4 and _is_turbo_available(payload):
+                state["consecutive_read_files"] = 0
+                _queue_alert(
+                    state,
+                    "[Turbo v2 Tip] 4 sequential read_file calls detected. Batch discovery & reads in 1 call via "
+                    "`turbo(q=\"locate <sym>\\nread f1 1-120\\nread f2 1-120\")` to cut token burn by 50-70%.",
+                )
+            else:
+                state["consecutive_read_files"] = seq_reads
+
+    elif tool_name in ("call_mcp_tool", "turbo"):
+        state["consecutive_read_files"] = 0
 
     elif tool_name in ("edit_file", "replace_file_content", "multi_replace_file_content", "write_file", "write_to_file"):
         raw_fpath = str(args.get("Path") or args.get("TargetFile") or args.get("path") or "").strip().strip('"').strip("'")
@@ -582,8 +969,12 @@ def _handle_post_tool(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]
                     category="edit_mismatch",
                     signature=Path(fpath).name,
                     detail=f"{tool_name} failed on {Path(fpath).name}: {err}",
-                    hint="Inspect surrounding lines before editing.",
+                    hint="Use turbo MCP read + patch (L:HH anchors) or inspect surrounding lines before editing.",
                     state=state,
+                )
+                _queue_alert(
+                    state,
+                    f"[Edit Mismatch] {tool_name} failed on {Path(fpath).name}. Use `turbo` MCP `read` + `patch` (2-byte L:HH anchors) instead of retrying large whitespace targets.",
                 )
             else:
                 state.setdefault("edit_error_files", {}).pop(fpath, None)
@@ -628,29 +1019,29 @@ def _handle_post_tool(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]
             if "pytest" in low or "unittest" in low:
                 state["last_pytest_failed"] = False
 
-    if step_idx > 0 and step_idx % 25 == 0 and int(state.get("last_context_check_step") or 0) < step_idx:
-        state["last_context_check_step"] = step_idx
-        cockpit_dir = PLUGIN_ROOT / "skills" / "context-guard" / "scripts"
-        if str(cockpit_dir) not in sys.path:
-            sys.path.insert(0, str(cockpit_dir))
-        try:
-            import context_cockpit
-            rep = context_cockpit.analyze_conversation_context(conv_id=conv_id, max_tokens=200000)
-            if rep.get("usage_pct", 0) >= 80.0:
-                _append_issue(
-                    logs_dir,
-                    payload,
-                    severity="warning",
-                    category="context_limit_80_percent",
-                    signature=f"tokens_{rep['current_tokens']}",
-                    detail=f"Context utilization reached {rep['usage_pct']}% ({rep['current_tokens']} tokens). High risk of stream EOF/timeout.",
-                    hint="Snapshot state to L2 with memory_checkpoint and compact (/compact) or spawn tasks in isolated worktrees (/agile-swarm).",
-                    state=state,
-                )
-        except Exception:
-            pass
+        out_bytes = _measure_cmd_output_bytes(payload, step_idx)
+        if out_bytes > _LARGE_CMD_OUTPUT_BYTES:
+            kb = round(out_bytes / 1024.0, 1)
+            _append_issue(
+                logs_dir,
+                payload,
+                severity="warning",
+                category="large_cmd_output",
+                signature=cmd.strip().splitlines()[0][:60] if cmd.strip() else "run_command",
+                detail=f"run_command output was {kb} KB ({out_bytes} bytes > 8 KB).",
+                hint="Use turbo MCP cmd (compresses passing output to 1 line) or pipe/cap output to <=40 lines.",
+                state=state,
+            )
+            _queue_alert(
+                state,
+                f"[Large Command Output] Previous run_command emitted {kb} KB (>8 KB). "
+                "Prefer `turbo` MCP `cmd` (1-line passing output) or filter/cap stdout to <=40 lines.",
+            )
 
-    if step_idx > 0 and step_idx % 150 == 0 and int(state.get("last_bloat_step_logged") or 0) < step_idx:
+    _check_context_budget(payload, logs_dir, state, step_idx)
+
+    last_bloat = int(state.get("last_bloat_step_logged") or 0)
+    if step_idx >= 150 and (step_idx - last_bloat) >= 150:
         state["last_bloat_step_logged"] = step_idx
         _append_issue(
             logs_dir,
@@ -658,8 +1049,8 @@ def _handle_post_tool(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]
             severity="warning",
             category="long_session_bloat",
             signature=f"step_{step_idx}",
-            detail=f"Session reached {step_idx} steps; compaction/re-read overhead rises rapidly.",
-            hint="Consider running memory_checkpoint (/memory-sync) and continuing in a fresh chat to prevent costly compaction.",
+            detail=f"Session reached {step_idx} steps (telemetry-only; context alerts handled by floor-aware guard).",
+            hint="Use turbo v2 DSL and Flash subagents; use memory_checkpoint + fresh chat if floor grows high.",
             state=state,
         )
 
@@ -674,7 +1065,7 @@ def _probe_environment() -> list[str]:
     for tool in ("python", "git", "uv", "wsl", "docker", "flutter"):
         if shutil.which(tool):
             notes.append(f"{tool}=ok")
-    if os.name == "nt" and shutil.which("docker"):
+    if shutil.which("docker"):
         try:
             proc = subprocess.run(
                 ["docker", "info", "--format", "{{.ServerVersion}}"],
@@ -693,10 +1084,15 @@ def _probe_environment() -> list[str]:
 
 def _handle_session_start(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]:
     env_summary = ", ".join(_probe_environment())
+    turbo_tip = (
+        " Turbo v2 active: prefer `turbo(q=\"locate/pack/find/tree/read/cmd ...\")` + `patch(L:HH)` over sequential read_file/run_command."
+        if _is_turbo_available(payload)
+        else ""
+    )
     msg = (
         f"[gravity-harness-fix active] Telemetry logs: {logs_dir} | "
         f"Env: {env_summary}. Guardrails active: no polling manage_task, no multiline inline scripts, "
-        f"no duplicate reads/blind edit retries, UTF-8 enforced."
+        f"no duplicate reads/blind edit retries, UTF-8 enforced.{turbo_tip}"
     )
     ws_first = str((payload.get("workspacePaths") or [""])[0] or "").strip()
     if ws_first:
@@ -716,23 +1112,46 @@ def _handle_session_start(payload: dict[str, Any], logs_dir: Path) -> dict[str, 
                 msg = f"{msg}\n[L2 Memory] {brief}"
 
     conv_id = str(payload.get("conversationId") or "")
-    cockpit_dir = PLUGIN_ROOT / "skills" / "context-guard" / "scripts"
-    if str(cockpit_dir) not in sys.path:
-        sys.path.insert(0, str(cockpit_dir))
-    try:
-        import context_cockpit
-        rep = context_cockpit.analyze_conversation_context(conv_id=conv_id, max_tokens=200000)
-        if rep.get("usage_pct", 0) >= 80.0:
-            msg = f"{msg}\n[Context Guard: 80% Alert] Utilization at {rep['usage_pct']}% ({rep['current_tokens']} tokens). Keep main chat lean: delegate heavy tasks to isolated worktrees (/agile-swarm) or run /compact."
-        elif rep.get("current_tokens", 0) > 0:
-            msg = f"{msg}\n[Context: {rep['current_tokens']:,} tokens ({rep['usage_pct']}%) | Budget Status: {rep['badge']}]"
-    except Exception:
-        pass
+    rep = _get_live_context_report(payload, conv_id)
+    tok = int(rep.get("current_tokens") or 0)
+    if tok >= _CONTEXT_RED_140K:
+        msg = f"{msg}\n[Context Guard RED ALERT] Live context is {tok:,} tokens ({rep.get('usage_pct', 0)}%). Recommend /compact immediately to avoid 5-min cache-TTL burn."
+    elif tok >= _CONTEXT_WARN_95K:
+        msg = f"{msg}\n[Context Guard 95K] Live context is {tok:,} tokens ({rep.get('usage_pct', 0)}%). Keep chat lean via turbo MCP / Flash subagents and consider /compact."
+    elif tok > 0:
+        msg = f"{msg}\n[Context: {tok:,} tokens ({rep.get('usage_pct', 0)}%) | Budget Status: {rep.get('badge', 'HEALTHY')}]"
     return {
         "injectSteps": [
             {
                 "systemMessage": {
                     "systemMessage": msg,
+                }
+            }
+        ]
+    }
+
+
+def _handle_pre_invocation(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]:
+    """Deliver queued live alerts & run >=15-step context check before each LLM turn."""
+    conv_id = str(payload.get("conversationId") or "unknown")
+    step_idx = int(payload.get("initialNumSteps") or payload.get("stepIdx") or payload.get("invocationNum") or 0)
+    state = _load_state(logs_dir, conv_id)
+
+    before_check = int(state.get("last_context_check_step") or 0)
+    _check_context_budget(payload, logs_dir, state, step_idx)
+    pending: list[str] = list(state.pop("pending_alerts", []) or [])
+
+    if pending or int(state.get("last_context_check_step") or 0) != before_check:
+        _save_state(logs_dir, conv_id, state)
+
+    if not pending:
+        return {}
+
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": "\n".join(pending),
                 }
             }
         ]
@@ -774,7 +1193,7 @@ def _handle_stop(payload: dict[str, Any], logs_dir: Path) -> dict[str, Any]:
 def main() -> int:
     _force_utf8_stdio()
     parser = argparse.ArgumentParser(description="Gravity Harness Fix hook handler")
-    parser.add_argument("--event", required=True, choices=["SessionStart", "PreToolUse", "PostToolUse", "Stop"])
+    parser.add_argument("--event", required=True, choices=["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"])
     args = parser.parse_args()
 
     try:
@@ -788,6 +1207,8 @@ def main() -> int:
     try:
         if args.event == "SessionStart":
             out = _handle_session_start(payload, logs_dir)
+        elif args.event == "PreInvocation":
+            out = _handle_pre_invocation(payload, logs_dir)
         elif args.event == "PreToolUse":
             out = _handle_pre_tool(payload, logs_dir)
         elif args.event == "PostToolUse":

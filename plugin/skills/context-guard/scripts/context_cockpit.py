@@ -29,16 +29,23 @@ except ImportError:
 
 
 def _resolve_app_data_dir() -> Path:
-    """Resolve Antigravity appDataDir across environment candidates."""
-    candidates = [
-        Path(r"C:\Gravity-5-1\home\.gemini\antigravity"),
-        Path.home() / ".gemini" / "antigravity",
-        Path(os.environ.get("APPDATA", "")) / "Google" / "Antigravity",
-    ]
+    """Resolve Antigravity appDataDir for the currently active profile first."""
+    candidates: list[Path] = []
+    # When installed at <home>/.gemini/config/plugins/gravity-harness-fix, parent^3 is <home>/.gemini
+    plugin_gemini_dir = PLUGIN_ROOT.parent.parent.parent
+    if plugin_gemini_dir.name.lower() == ".gemini":
+        candidates.append(plugin_gemini_dir / "antigravity")
+    candidates.append(Path.home() / ".gemini" / "antigravity")
+    userprofile = os.environ.get("USERPROFILE", "").strip()
+    if userprofile:
+        candidates.append(Path(userprofile) / ".gemini" / "antigravity")
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.append(Path(appdata) / "Google" / "Antigravity")
     for c in candidates:
         if c.exists() and (c / "brain").is_dir():
             return c
-    return candidates[0]
+    return candidates[0] if candidates else (Path.home() / ".gemini" / "antigravity")
 
 
 def find_latest_conversation(app_data_dir: Path | None = None) -> tuple[str, Path] | None:
@@ -69,20 +76,26 @@ def analyze_conversation_context(
     app_data_dir: Path | None = None,
     max_tokens: int = 200000,
     workspace: Path | None = None,
+    transcript_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Parse transcript and evaluate exact token volume and 80% threshold status."""
+    """Parse transcript and evaluate true live token volume (input + cache_read + output)."""
     app_dir = app_data_dir or _resolve_app_data_dir()
-    transcript_path: Path | None = None
+    resolved_transcript: Path | None = None
     resolved_conv_id = conv_id or ""
 
-    if conv_id:
+    if transcript_path:
+        cand_tp = Path(transcript_path)
+        if cand_tp.is_file():
+            resolved_transcript = cand_tp
+    if resolved_transcript is None and conv_id:
         cand = app_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
         if cand.is_file():
-            transcript_path = cand
-    if transcript_path is None:
+            resolved_transcript = cand
+    if resolved_transcript is None:
         latest = find_latest_conversation(app_dir)
         if latest:
-            resolved_conv_id, transcript_path = latest
+            resolved_conv_id, resolved_transcript = latest
+    transcript_path_obj = resolved_transcript
 
     total_steps = 0
     input_tokens = 0
@@ -92,10 +105,14 @@ def analyze_conversation_context(
     checkpoint_steps = 0
     user_inputs = 0
     planner_responses = 0
+    last_checkpoint_idx = 0
+    first_planner_tokens = 0
+    baseline_after_compact = 0
+    saw_planner_after_checkpoint = False
 
-    if transcript_path and transcript_path.is_file():
+    if transcript_path_obj and transcript_path_obj.is_file():
         try:
-            for line in transcript_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in transcript_path_obj.read_text(encoding="utf-8", errors="replace").splitlines():
                 if not line.strip():
                     continue
                 try:
@@ -108,21 +125,36 @@ def analyze_conversation_context(
                     error_steps += 1
                 elif stype == "CHECKPOINT":
                     checkpoint_steps += 1
+                    last_checkpoint_idx = total_steps
+                    baseline_after_compact = 0
+                    saw_planner_after_checkpoint = False
                 elif stype == "USER_INPUT":
                     user_inputs += 1
                 elif stype == "PLANNER_RESPONSE":
                     planner_responses += 1
-                    # Extract latest token counts
-                    if "input_tokens" in row:
-                        input_tokens = int(row.get("input_tokens") or 0)
-                    if "output_tokens" in row:
-                        output_tokens = int(row.get("output_tokens") or 0)
-                    if "cache_read_tokens" in row:
-                        cache_read_tokens = int(row.get("cache_read_tokens") or 0)
+                    # Extract latest non-null token counts (skip in-progress empty rows)
+                    in_tok = row.get("input_tokens")
+                    cache_tok = row.get("cache_read_tokens")
+                    out_tok = row.get("output_tokens")
+                    if in_tok is not None or cache_tok is not None:
+                        input_tokens = int(in_tok or 0)
+                        cache_read_tokens = int(cache_tok or 0)
+                        output_tokens = int(out_tok or 0)
+                        row_total = input_tokens + cache_read_tokens + output_tokens
+                        if first_planner_tokens == 0:
+                            first_planner_tokens = row_total
+                        if checkpoint_steps > 0 and not saw_planner_after_checkpoint:
+                            baseline_after_compact = row_total
+                            saw_planner_after_checkpoint = True
         except OSError:
             pass
 
-    current_tokens = input_tokens + output_tokens
+    # Live context window includes cached prefix + uncached input suffix + output
+    current_tokens = input_tokens + cache_read_tokens + output_tokens
+    effective_baseline = baseline_after_compact if checkpoint_steps > 0 else first_planner_tokens
+    steps_since_compact = max(0, total_steps - last_checkpoint_idx) if checkpoint_steps > 0 else total_steps
+    growth_since_compact = max(0, current_tokens - effective_baseline) if effective_baseline > 0 else 0
+    compact_effective = (effective_baseline < 90000) if (checkpoint_steps > 0 and effective_baseline > 0) else True
     usage_pct = round((current_tokens / max(1, max_tokens)) * 100.0, 1)
 
     if usage_pct >= 80.0:
@@ -154,7 +186,7 @@ def analyze_conversation_context(
 
     return {
         "conversation_id": resolved_conv_id,
-        "transcript_path": str(transcript_path) if transcript_path else "",
+        "transcript_path": str(transcript_path_obj) if transcript_path_obj else "",
         "max_tokens": max_tokens,
         "current_tokens": current_tokens,
         "input_tokens": input_tokens,
@@ -169,6 +201,10 @@ def analyze_conversation_context(
         "planner_responses": planner_responses,
         "error_steps": error_steps,
         "checkpoint_compactions": checkpoint_steps,
+        "baseline_after_compact": effective_baseline,
+        "growth_since_compact": growth_since_compact,
+        "steps_since_compact": steps_since_compact,
+        "compact_effective": compact_effective,
         "isolated_worktree_count": len(worktree_slices),
         "isolated_worktrees": worktree_slices,
         "recommendation": (
